@@ -86,31 +86,47 @@ python pipeline.py --batch batch_structures.json --music ./track.mp3
 python pipeline.py --estimate
 ```
 
+### View Run History
+```bash
+python pipeline.py --catalog
+```
+
 ## Output Structure
+
+Each pipeline run creates an isolated directory with all assets. Final videos are also copied to a central `library/` folder for easy browsing/uploading.
 
 ```
 output/
-├── images/
-│   ├── image_1_raw_land.png
-│   ├── image_2_land_clearing.png
-│   ├── image_3_foundation.png
-│   ├── image_4_mid_construction.png
-│   ├── image_5_completed_unfurnished.png
-│   └── image_6_completed_activated.png
-├── videos/
-│   ├── video_1.mp4
-│   ├── video_2.mp4
-│   ├── video_3.mp4
-│   ├── video_4.mp4
-│   └── video_5.mp4
-├── final/
-│   └── final_video.mp4
-├── debug/
-│   ├── claude_raw_response.txt
-│   └── submit_*.json
-├── prompts.json
-└── state.json
+├── runs/
+│   ├── luxury-beachfront-resort-villa/
+│   │   ├── images/
+│   │   │   ├── 1_raw_land.png
+│   │   │   ├── 2_land_clearing.png
+│   │   │   ├── 3_foundation.png
+│   │   │   ├── 4_mid_construction.png
+│   │   │   ├── 5_completed_unfurnished.png
+│   │   │   └── 6_completed_activated.png
+│   │   ├── clips/
+│   │   │   ├── 1_raw_land_to_land_clearing.mp4
+│   │   │   ├── 2_land_clearing_to_foundation.mp4
+│   │   │   ├── 3_foundation_to_mid_construction.mp4
+│   │   │   ├── 4_mid_construction_to_completed_unfurnished.mp4
+│   │   │   └── 5_completed_unfurnished_to_completed_activated.mp4
+│   │   ├── debug/
+│   │   │   ├── claude_raw_response.txt
+│   │   │   └── submit_*.json
+│   │   ├── final.mp4
+│   │   ├── prompts.json
+│   │   └── state.json
+│   └── modern-japanese-zen-garden/
+│       └── ...
+├── library/
+│   ├── luxury-beachfront-resort-villa.mp4
+│   └── modern-japanese-zen-garden.mp4
+└── catalog.json
 ```
+
+Re-running the same structure creates `luxury-beachfront-resort-villa_2/`, `_3`, etc.
 
 ## Cost Per Video
 

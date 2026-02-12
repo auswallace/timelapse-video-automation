@@ -20,9 +20,11 @@ Usage:
 """
 
 import os
+import re
 import sys
 import json
 import time
+import shutil
 import argparse
 import requests
 import subprocess
@@ -52,12 +54,17 @@ GENERATE_AUDIO = False      # We add our own music track
 MAX_RETRIES = 3
 RETRY_BACKOFF_BASE = 2  # seconds — doubles each retry (2, 4, 8)
 
-# Output directory
-OUTPUT_DIR = Path("output")
-IMAGES_DIR = OUTPUT_DIR / "images"
-VIDEOS_DIR = OUTPUT_DIR / "videos"
-FINAL_DIR = OUTPUT_DIR / "final"
-DEBUG_DIR = OUTPUT_DIR / "debug"
+# Base output directory
+BASE_OUTPUT_DIR = Path("output")
+RUNS_DIR = BASE_OUTPUT_DIR / "runs"
+LIBRARY_DIR = BASE_OUTPUT_DIR / "library"
+CATALOG_PATH = BASE_OUTPUT_DIR / "catalog.json"
+
+# Per-run directories (set dynamically by create_run_dir)
+RUN_DIR = None       # output/runs/2025-02-12_luxury-beachfront-resort-villa/
+IMAGES_DIR = None    # .../images/
+CLIPS_DIR = None     # .../clips/
+DEBUG_DIR = None     # .../debug/
 
 # The master prompt — exterior drone-view construction pipeline (6 images, 5 videos)
 MASTER_PROMPT = """You are a cinematic AI workflow generator. You do NOT behave like a conversational assistant. You behave like a structured interactive system with defined states.
@@ -201,8 +208,49 @@ def phase_banner(number, total, title):
     print(f"  {'='*50}")
 
 
-def ensure_dirs():
-    for d in [OUTPUT_DIR, IMAGES_DIR, VIDEOS_DIR, FINAL_DIR, DEBUG_DIR]:
+def slugify(text):
+    """Convert text to a filesystem-safe slug: 'Luxury Beachfront Resort' -> 'luxury-beachfront-resort'."""
+    text = text.lower().strip()
+    text = re.sub(r'[^\w\s-]', '', text)   # Remove non-word chars (except spaces/hyphens)
+    text = re.sub(r'[\s_]+', '-', text)     # Spaces/underscores -> hyphens
+    text = re.sub(r'-+', '-', text)         # Collapse multiple hyphens
+    return text.strip('-')[:80]             # Cap length for sanity
+
+
+def create_run_dir(structure_name):
+    """
+    Create a run directory named after the structure.
+    Example: output/runs/luxury-beachfront-resort-villa/
+    If that folder already exists, appends _2, _3, etc.
+    """
+    global RUN_DIR, IMAGES_DIR, CLIPS_DIR, DEBUG_DIR
+
+    slug = slugify(structure_name)
+    run_name = slug
+
+    # If folder already exists (re-running same structure), add suffix
+    candidate = RUNS_DIR / run_name
+    if candidate.exists():
+        counter = 2
+        while (RUNS_DIR / f"{slug}_{counter}").exists():
+            counter += 1
+        run_name = f"{slug}_{counter}"
+
+    RUN_DIR = RUNS_DIR / run_name
+    IMAGES_DIR = RUN_DIR / "images"
+    CLIPS_DIR = RUN_DIR / "clips"
+    DEBUG_DIR = RUN_DIR / "debug"
+
+    for d in [RUN_DIR, IMAGES_DIR, CLIPS_DIR, DEBUG_DIR, LIBRARY_DIR]:
+        d.mkdir(parents=True, exist_ok=True)
+
+    log(f"Run directory: {RUN_DIR}", "OK")
+    return RUN_DIR
+
+
+def ensure_base_dirs():
+    """Create the base output structure (runs/, library/)."""
+    for d in [BASE_OUTPUT_DIR, RUNS_DIR, LIBRARY_DIR]:
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -243,26 +291,99 @@ def download_file(url, dest_path):
 # ---------------------------------------------
 # STATE MANAGEMENT (Resume Support)
 # ---------------------------------------------
-def load_state():
-    """Load pipeline state from disk if it exists."""
-    state_path = OUTPUT_DIR / "state.json"
-    if state_path.exists():
-        with open(state_path) as f:
-            return json.load(f)
+def load_state(run_dir=None):
+    """Load pipeline state from disk if it exists.
+
+    If run_dir is specified, loads from that run.
+    Otherwise, finds the most recent incomplete run.
+    """
+    if run_dir:
+        state_path = Path(run_dir) / "state.json"
+        if state_path.exists():
+            with open(state_path) as f:
+                return json.load(f)
+        return None
+
+    # Find most recent incomplete run
+    if not RUNS_DIR.exists():
+        return None
+    runs = sorted(RUNS_DIR.iterdir(), reverse=True)
+    for run in runs:
+        state_path = run / "state.json"
+        if state_path.exists():
+            with open(state_path) as f:
+                state = json.load(f)
+            if state.get("phase") != "complete":
+                state["_run_dir"] = str(run)
+                return state
     return None
 
 
 def save_state(state):
     """Persist pipeline state to disk after each successful step."""
-    state_path = OUTPUT_DIR / "state.json"
+    state_path = RUN_DIR / "state.json"
     with open(state_path, "w") as f:
         json.dump(state, f, indent=2)
 
 
 def clear_state():
-    """Remove state file for a fresh start."""
-    state_path = OUTPUT_DIR / "state.json"
-    state_path.unlink(missing_ok=True)
+    """Remove state file for a fresh start (clears most recent incomplete run)."""
+    if not RUNS_DIR.exists():
+        return
+    runs = sorted(RUNS_DIR.iterdir(), reverse=True)
+    for run in runs:
+        state_path = run / "state.json"
+        if state_path.exists():
+            with open(state_path) as f:
+                state = json.load(f)
+            if state.get("phase") != "complete":
+                state_path.unlink(missing_ok=True)
+                log(f"Cleared state for: {run.name}", "OK")
+                return
+
+
+# ---------------------------------------------
+# CATALOG TRACKING
+# ---------------------------------------------
+def load_catalog():
+    """Load the catalog of all runs."""
+    if CATALOG_PATH.exists():
+        with open(CATALOG_PATH) as f:
+            return json.load(f)
+    return {"runs": []}
+
+
+def save_catalog(catalog):
+    """Save the catalog to disk."""
+    with open(CATALOG_PATH, "w") as f:
+        json.dump(catalog, f, indent=2)
+
+
+def catalog_add_run(structure_name, run_dir, library_path=None, duration=None,
+                    status="complete", cost=None, error=None):
+    """Add a completed (or failed) run to the catalog."""
+    ensure_base_dirs()
+    catalog = load_catalog()
+
+    entry = {
+        "structure": structure_name,
+        "date": datetime.now().isoformat(),
+        "run_dir": str(run_dir),
+        "status": status,
+    }
+    if library_path:
+        entry["library_file"] = str(library_path)
+    if duration is not None:
+        entry["video_duration_sec"] = round(duration, 1)
+    if cost is not None:
+        entry["estimated_cost"] = round(cost, 2)
+    if error:
+        entry["error"] = str(error)
+
+    catalog["runs"].append(entry)
+    save_catalog(catalog)
+    log(f"Catalog updated — {len(catalog['runs'])} total runs", "OK")
+    return entry
 
 
 # ---------------------------------------------
@@ -407,8 +528,9 @@ def generate_prompts(structure_input=None, choice_number=None):
     raw_text = resp.json()["content"][0]["text"]
 
     # Save raw response for debugging
-    with open(DEBUG_DIR / "claude_raw_response.txt", "w") as f:
-        f.write(raw_text)
+    if DEBUG_DIR:
+        with open(DEBUG_DIR / "claude_raw_response.txt", "w") as f:
+            f.write(raw_text)
 
     # Parse JSON (strip markdown fences if present)
     clean = raw_text.strip()
@@ -422,8 +544,9 @@ def generate_prompts(structure_input=None, choice_number=None):
     log(f"Generated {len(prompts['image_prompts'])} image prompts", "OK")
     log(f"Generated {len(prompts['video_prompts'])} video prompts", "OK")
 
-    # Save prompts for reference
-    with open(OUTPUT_DIR / "prompts.json", "w") as f:
+    # Save prompts for reference (in run dir if available, else base)
+    prompts_path = RUN_DIR / "prompts.json" if RUN_DIR else BASE_OUTPUT_DIR / "prompts.json"
+    with open(prompts_path, "w") as f:
         json.dump(prompts, f, indent=2)
 
     return prompts
@@ -463,8 +586,9 @@ def wavespeed_submit(model, payload):
             data = resp.json()
 
             # Save raw response for debugging
-            with open(DEBUG_DIR / f"submit_{model.replace('/', '_')}_{int(time.time())}.json", "w") as f:
-                json.dump(data, f, indent=2)
+            if DEBUG_DIR:
+                with open(DEBUG_DIR / f"submit_{model.replace('/', '_')}_{int(time.time())}.json", "w") as f:
+                    json.dump(data, f, indent=2)
 
             request_id = data.get("data", {}).get("id") or data.get("id")
             if not request_id:
@@ -588,8 +712,8 @@ def generate_images(prompts, state=None):
         outputs = wavespeed_poll(request_id, max_wait=120, interval=3)
         image_url = outputs[0] if isinstance(outputs[0], str) else outputs[0].get("url")
 
-        # Download locally
-        local_path = IMAGES_DIR / f"image_{i+1}_{stage}.png"
+        # Download locally (clean filename: 1_raw_land.png, 2_land_clearing.png, etc.)
+        local_path = IMAGES_DIR / f"{i+1}_{stage}.png"
         download_file(image_url, local_path)
         image_results.append((local_path, image_url))
 
@@ -664,7 +788,10 @@ def generate_videos(prompts, image_results, state=None):
         outputs = wavespeed_poll(request_id, max_wait=600, interval=10)
         video_url = outputs[0] if isinstance(outputs[0], str) else outputs[0].get("url")
 
-        local_path = VIDEOS_DIR / f"video_{i+1}.mp4"
+        # Descriptive filename: 1_raw_land_to_land_clearing.mp4
+        stage_from = prompts["image_prompts"][first_idx]["stage"]
+        stage_to = prompts["image_prompts"][last_idx]["stage"]
+        local_path = CLIPS_DIR / f"{i+1}_{stage_from}_to_{stage_to}.mp4"
         download_file(video_url, local_path)
         video_paths.append(local_path)
 
@@ -682,26 +809,28 @@ def generate_videos(prompts, image_results, state=None):
 # ---------------------------------------------
 # STEP 4: ASSEMBLY (FFmpeg)
 # ---------------------------------------------
-def assemble_final_video(video_paths, music_path=None):
+def assemble_final_video(video_paths, music_path=None, structure_name=None):
     """
     Concatenate video clips and optionally mix in background music.
 
     Uses FFmpeg:
       1. Concat all clips in sequence
       2. If music provided: mix at -20dB with fade-out
-      3. Export final video
+      3. Export final video to run dir + copy to library
+
+    Returns (run_path, library_path) tuple.
     """
     phase_banner(4, 4, "VIDEO ASSEMBLY")
     log("Assembling final video...", "STEP")
 
     # Create concat file list for FFmpeg
-    concat_file = OUTPUT_DIR / "concat_list.txt"
+    concat_file = RUN_DIR / "concat_list.txt"
     with open(concat_file, "w") as f:
         for vp in video_paths:
             f.write(f"file '{Path(vp).resolve()}'\n")
 
     # Step 1: Concatenate clips
-    concat_output = OUTPUT_DIR / "concat_raw.mp4"
+    concat_output = RUN_DIR / "concat_raw.mp4"
     result = subprocess.run([
         "ffmpeg", "-y",
         "-f", "concat",
@@ -725,7 +854,8 @@ def assemble_final_video(video_paths, music_path=None):
     total_duration = float(probe.stdout.strip())
     log(f"Total duration: {total_duration:.1f}s", "INFO")
 
-    final_output = FINAL_DIR / "final_video.mp4"
+    # Final video goes directly in the run directory
+    final_output = RUN_DIR / "final.mp4"
 
     if music_path and Path(music_path).exists():
         # Mix in background music at -20dB with 5s fade-out at end
@@ -784,12 +914,27 @@ def assemble_final_video(video_paths, music_path=None):
 
         log("No music file provided -- used video audio only", "INFO")
 
+    # Copy final video to library/ — named after the structure
+    slug = slugify(structure_name) if structure_name else "video"
+    library_name = f"{slug}.mp4"
+    library_path = LIBRARY_DIR / library_name
+
+    # If same name exists (re-run), add suffix
+    if library_path.exists():
+        counter = 2
+        while (LIBRARY_DIR / f"{slug}_{counter}.mp4").exists():
+            counter += 1
+        library_path = LIBRARY_DIR / f"{slug}_{counter}.mp4"
+
+    shutil.copy2(str(final_output), str(library_path))
+    log(f"Library copy -> {library_path}", "OK")
+
     # Cleanup temp files
     concat_output.unlink(missing_ok=True)
     concat_file.unlink(missing_ok=True)
 
     log(f"Final video -> {final_output}", "OK")
-    return final_output
+    return final_output, library_path, total_duration
 
 
 # ---------------------------------------------
@@ -814,20 +959,21 @@ def upscale_video(video_path):
 # ---------------------------------------------
 # COST ESTIMATOR
 # ---------------------------------------------
-def estimate_cost():
+def estimate_cost(quiet=False):
     """Estimate the cost per video based on current WaveSpeed pricing."""
     image_cost = 6 * 0.14          # 6 images x ~$0.14 each (Nano Banana Pro)
     video_cost = 5 * 0.80          # 5 videos x $0.80 each (Veo 3.1 Fast, no audio)
     claude_cost = 0.05             # ~1 Claude API call
     total = image_cost + video_cost + claude_cost
 
-    print("\n  Cost Estimate Per Video:")
-    print(f"     Images (6x Nano Banana Pro):  ${image_cost:.2f}")
-    print(f"     Videos (5x Veo 3.1 Fast):     ${video_cost:.2f}")
-    print(f"     Prompts (1x Claude Sonnet):    ${claude_cost:.2f}")
-    print(f"     ---------------------------------")
-    print(f"     Total:                         ${total:.2f}")
-    print()
+    if not quiet:
+        print("\n  Cost Estimate Per Video:")
+        print(f"     Images (6x Nano Banana Pro):  ${image_cost:.2f}")
+        print(f"     Videos (5x Veo 3.1 Fast):     ${video_cost:.2f}")
+        print(f"     Prompts (1x Claude Sonnet):    ${claude_cost:.2f}")
+        print(f"     ---------------------------------")
+        print(f"     Total:                         ${total:.2f}")
+        print()
     return total
 
 
@@ -837,12 +983,14 @@ def estimate_cost():
 def run_batch(structures, music_path=None):
     """
     Generate multiple videos in sequence.
+    Each video gets its own run directory.
 
     Args:
         structures: List of structure descriptions
         music_path: Optional path to background music file
     """
     log(f"BATCH MODE: Generating {len(structures)} videos", "STEP")
+    ensure_base_dirs()
 
     results = []
     for i, structure in enumerate(structures):
@@ -850,37 +998,45 @@ def run_batch(structures, music_path=None):
         log(f"Batch {i+1}/{len(structures)}: {structure}", "STEP")
         print(f"  {'='*50}")
 
-        # Override output dirs per batch item
-        global OUTPUT_DIR, IMAGES_DIR, VIDEOS_DIR, FINAL_DIR, DEBUG_DIR
-        OUTPUT_DIR = Path(f"output/batch_{i+1}")
-        IMAGES_DIR = OUTPUT_DIR / "images"
-        VIDEOS_DIR = OUTPUT_DIR / "videos"
-        FINAL_DIR = OUTPUT_DIR / "final"
-        DEBUG_DIR = OUTPUT_DIR / "debug"
-        ensure_dirs()
-
         try:
+            # Each batch item gets its own run directory
             prompts = generate_prompts(structure_input=structure)
-            state = {"phase": "images", "images": [], "videos": []}
+            create_run_dir(prompts["structure_name"])
+
+            state = {"phase": "images", "images": [], "videos": [], "structure": structure}
             save_state(state)
+
             image_results = generate_images(prompts, state=state)
             state["phase"] = "videos"
             save_state(state)
+
             video_paths = generate_videos(prompts, image_results, state=state)
             state["phase"] = "assembly"
             save_state(state)
-            final = assemble_final_video(video_paths, music_path)
+
+            final, library_path, duration = assemble_final_video(
+                video_paths, music_path, structure_name=prompts["structure_name"]
+            )
+
             state["phase"] = "complete"
             save_state(state)
-            results.append({"structure": structure, "output": str(final), "status": "success"})
+
+            catalog_add_run(
+                prompts["structure_name"], RUN_DIR,
+                library_path=library_path, duration=duration,
+                cost=estimate_cost(quiet=True),
+            )
+
+            results.append({"structure": structure, "output": str(final), "library": str(library_path), "status": "success"})
         except Exception as e:
             log(f"Batch item {i+1} failed: {e}", "ERR")
+            catalog_add_run(structure, RUN_DIR or "unknown", status="failed", error=e)
             results.append({"structure": structure, "error": str(e), "status": "failed"})
 
     # Summary
-    print("\n" + "="*50)
+    print(f"\n  {'='*50}")
     print("  BATCH RESULTS")
-    print("="*50)
+    print(f"  {'='*50}")
     for r in results:
         status = "OK" if r["status"] == "success" else "FAIL"
         print(f"  [{status}] {r['structure']}: {r.get('output', r.get('error'))}")
@@ -902,11 +1058,32 @@ def main():
     parser.add_argument("--resume", action="store_true", help="Resume from last saved state")
     parser.add_argument("--fresh", action="store_true", help="Clear saved state and start fresh")
     parser.add_argument("--dry-run", action="store_true", help="Generate prompts only (no images/video)")
+    parser.add_argument("--catalog", action="store_true", help="Show catalog of all runs and exit")
     args = parser.parse_args()
 
     # Cost estimate doesn't need API keys
     if args.estimate:
         estimate_cost()
+        return
+
+    # Show catalog
+    if args.catalog:
+        ensure_base_dirs()
+        catalog = load_catalog()
+        if not catalog["runs"]:
+            print("  No runs yet.")
+            return
+        print(f"\n  {'='*60}")
+        print(f"  PIPELINE CATALOG — {len(catalog['runs'])} runs")
+        print(f"  {'='*60}")
+        for i, run in enumerate(catalog["runs"], 1):
+            status = "OK" if run["status"] == "complete" else "FAIL"
+            date = run["date"][:10]
+            dur = run.get("video_duration_sec", "?")
+            cost = run.get("estimated_cost", "?")
+            print(f"  {i:3d}. [{status}] {date}  {run['structure']}")
+            print(f"       Duration: {dur}s | Cost: ${cost} | {run.get('library_file', run['run_dir'])}")
+        print(f"  {'='*60}\n")
         return
 
     # Validate API keys
@@ -940,7 +1117,7 @@ def main():
     print("  CONSTRUCTION TIME-LAPSE PIPELINE")
     print(f"  {'='*50}")
 
-    ensure_dirs()
+    ensure_base_dirs()
     estimate_cost()
 
     # Handle fresh start
@@ -955,6 +1132,15 @@ def main():
     if args.resume:
         state = load_state()
         if state:
+            # Restore the run directory from saved state
+            saved_run_dir = state.pop("_run_dir", None)
+            if saved_run_dir:
+                global RUN_DIR, IMAGES_DIR, CLIPS_DIR, DEBUG_DIR
+                RUN_DIR = Path(saved_run_dir)
+                IMAGES_DIR = RUN_DIR / "images"
+                CLIPS_DIR = RUN_DIR / "clips"
+                DEBUG_DIR = RUN_DIR / "debug"
+                log(f"Resuming run: {RUN_DIR.name}", "OK")
             log(f"Resuming from phase: {state.get('phase', 'unknown')}", "OK")
         else:
             log("No saved state found — starting from scratch", "INFO")
@@ -973,19 +1159,28 @@ def main():
             structure_input=structure,
             choice_number=args.choice,
         )
+
+        # Create run directory now that we know the structure name
+        create_run_dir(prompts["structure_name"])
+
+        # Re-save prompts into the run directory
+        with open(RUN_DIR / "prompts.json", "w") as f:
+            json.dump(prompts, f, indent=2)
+
         state["phase"] = "images"
-        state["structure"] = structure or args.structure or "auto"
+        state["structure"] = prompts["structure_name"]
         save_state(state)
     else:
-        # Load prompts from disk
-        with open(OUTPUT_DIR / "prompts.json") as f:
+        # Load prompts from the run's directory
+        with open(RUN_DIR / "prompts.json") as f:
             prompts = json.load(f)
         log(f"Loaded saved prompts for: {prompts['structure_name']}", "OK")
 
     # Dry-run stops here
     if args.dry_run:
-        log("Dry run complete — prompts saved to output/prompts.json", "OK")
+        log(f"Dry run complete — prompts saved to {RUN_DIR / 'prompts.json'}", "OK")
         print(f"\n  Structure: {prompts['structure_name']}")
+        print(f"  Run directory: {RUN_DIR}")
         for ip in prompts["image_prompts"]:
             print(f"  Image {ip['id']} ({ip['stage']}): {ip['prompt'][:80]}...")
         for vp in prompts["video_prompts"]:
@@ -1014,7 +1209,9 @@ def main():
         log(f"Loaded {len(video_paths)} saved videos", "OK")
 
     # Phase 4: Assembly
-    final_video = assemble_final_video(video_paths, music_path=args.music)
+    final_video, library_path, duration = assemble_final_video(
+        video_paths, music_path=args.music, structure_name=prompts["structure_name"]
+    )
 
     # Phase 5: Upscale (optional)
     final_video = upscale_video(final_video)
@@ -1023,14 +1220,24 @@ def main():
     state["phase"] = "complete"
     save_state(state)
 
+    # Add to catalog
+    catalog_add_run(
+        prompts["structure_name"], RUN_DIR,
+        library_path=library_path, duration=duration,
+        cost=estimate_cost(quiet=True),
+    )
+
     elapsed = time.time() - start_time
 
     print(f"\n  {'='*50}")
     print(f"  PIPELINE COMPLETE")
-    print(f"  Output: {final_video}")
-    print(f"  Time: {elapsed/60:.1f} minutes")
-    print(f"  Images: {IMAGES_DIR}")
-    print(f"  Clips: {VIDEOS_DIR}")
+    print(f"  {'='*50}")
+    print(f"  Structure: {prompts['structure_name']}")
+    print(f"  Run dir:   {RUN_DIR}")
+    print(f"  Final:     {final_video}")
+    print(f"  Library:   {library_path}")
+    print(f"  Duration:  {duration:.1f}s")
+    print(f"  Time:      {elapsed/60:.1f} minutes")
     print(f"  {'='*50}\n")
 
 
