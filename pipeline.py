@@ -47,7 +47,7 @@ VIDEO_MODEL = "google/veo3.1-fast/image-to-video"            # First + Last fram
 # Video settings
 VIDEO_DURATION = 8          # seconds per clip (4, 6, or 8)
 VIDEO_RESOLUTION = "1080p"  # 720p or 1080p
-VIDEO_ASPECT_RATIO = "16:9" # 16:9 or 9:16 (shorts)
+VIDEO_ASPECT_RATIO = "9:16"  # 9:16 (TikTok/Shorts/Reels) or 16:9 (landscape)
 GENERATE_AUDIO = False      # We add our own music track
 
 # Retry settings
@@ -389,14 +389,9 @@ def catalog_add_run(structure_name, run_dir, library_path=None, duration=None,
 # ---------------------------------------------
 # STEP 0: INTERACTIVE STRUCTURE SELECTION
 # ---------------------------------------------
-def select_structure_interactive():
-    """
-    Ask Claude for 10 structure options, display them, and let the user pick.
-    Returns the chosen structure description string.
-    """
-    log("Fetching structure options from Claude...", "STEP")
-
-    selection_prompt = """Generate a numbered list of exactly 10 diverse, visually dramatic architectural structures suitable for an exterior drone-view construction time-lapse video.
+def _fetch_structure_options(already_seen=None):
+    """Call Claude to get 10 structure options. Returns list of strings."""
+    base_prompt = """Generate a numbered list of exactly 10 diverse, visually dramatic architectural structures suitable for an exterior drone-view construction time-lapse video.
 
 Each should be a full exterior structure viewed from outside. Include a mix of:
 - Residential (mansions, villas, estates)
@@ -405,6 +400,10 @@ Each should be a full exterior structure viewed from outside. Include a mix of:
 
 Respond with ONLY a JSON array of 10 strings, no markdown, no explanation:
 ["structure 1", "structure 2", ..., "structure 10"]"""
+
+    if already_seen:
+        avoid_list = ", ".join(f'"{s}"' for s in already_seen)
+        base_prompt += f"\n\nIMPORTANT: Do NOT repeat any of these previously suggested structures: [{avoid_list}]. Generate completely different ideas."
 
     for attempt in range(MAX_RETRIES):
         try:
@@ -419,7 +418,7 @@ Respond with ONLY a JSON array of 10 strings, no markdown, no explanation:
                 json={
                     "model": "claude-sonnet-4-5-20250929",
                     "max_tokens": 1024,
-                    "messages": [{"role": "user", "content": selection_prompt}],
+                    "messages": [{"role": "user", "content": base_prompt}],
                 },
                 timeout=60,
             )
@@ -444,32 +443,52 @@ Respond with ONLY a JSON array of 10 strings, no markdown, no explanation:
         clean = clean.split("\n", 1)[1]
         clean = clean.rsplit("```", 1)[0]
 
-    structures = json.loads(clean)
+    return json.loads(clean)
 
-    # Display options
-    print(f"\n  {'='*50}")
-    print("  SELECT A STRUCTURE")
-    print(f"  {'='*50}")
-    for i, s in enumerate(structures, 1):
-        print(f"  {i:2d}. {s}")
-    print(f"  {'='*50}")
 
-    # Get user choice
+def select_structure_interactive():
+    """
+    Ask Claude for 10 structure options, display them, and let the user pick.
+    Type 'r' or '0' to regenerate a fresh batch of 10 different ideas.
+    Returns the chosen structure description string.
+    """
+    already_seen = []
+    round_num = 1
+
     while True:
-        try:
-            choice = input("\n  Enter a number (1-10): ").strip()
-            idx = int(choice)
-            if 1 <= idx <= len(structures):
-                selected = structures[idx - 1]
-                log(f"Selected: {selected}", "OK")
-                return selected
-            else:
-                print(f"  Please enter a number between 1 and {len(structures)}")
-        except ValueError:
-            print("  Please enter a valid number")
-        except (EOFError, KeyboardInterrupt):
-            print("\n  Cancelled.")
-            sys.exit(0)
+        log(f"Fetching structure options from Claude (round {round_num})...", "STEP")
+        structures = _fetch_structure_options(already_seen if already_seen else None)
+        already_seen.extend(structures)
+
+        # Display options
+        print(f"\n  {'='*50}")
+        print(f"  SELECT A STRUCTURE (round {round_num})")
+        print(f"  {'='*50}")
+        for i, s in enumerate(structures, 1):
+            print(f"  {i:2d}. {s}")
+        print(f"  {'='*50}")
+        print(f"   r. Generate 10 new ideas")
+
+        # Get user choice
+        while True:
+            try:
+                choice = input("\n  Enter a number (1-10) or 'r' to regenerate: ").strip().lower()
+                if choice in ("r", "0"):
+                    round_num += 1
+                    log("Regenerating — fetching 10 completely different ideas...", "STEP")
+                    break  # break inner loop to regenerate
+                idx = int(choice)
+                if 1 <= idx <= len(structures):
+                    selected = structures[idx - 1]
+                    log(f"Selected: {selected}", "OK")
+                    return selected
+                else:
+                    print(f"  Please enter a number between 1 and {len(structures)}")
+            except ValueError:
+                print("  Please enter a valid number or 'r' to regenerate")
+            except (EOFError, KeyboardInterrupt):
+                print("\n  Cancelled.")
+                sys.exit(0)
 
 
 # ---------------------------------------------
@@ -692,7 +711,7 @@ def generate_images(prompts, state=None):
             request_id = wavespeed_submit(IMAGE_MODEL, {
                 "prompt": prompt_text,
                 "resolution": "1k",
-                "aspect_ratio": "16:9",
+                "aspect_ratio": VIDEO_ASPECT_RATIO,
                 "output_format": "png",
                 "enable_sync_mode": False,
                 "enable_base64_output": False,
@@ -1054,7 +1073,7 @@ def main():
     parser.add_argument("--music", type=str, help="Path to background music file (.mp3)")
     parser.add_argument("--estimate", action="store_true", help="Show cost estimate and exit")
     parser.add_argument("--batch", type=str, help="Path to JSON file with list of structures for batch mode")
-    parser.add_argument("--shorts", action="store_true", help="Generate in 9:16 vertical format for Shorts/Reels")
+    parser.add_argument("--landscape", action="store_true", help="Generate in 16:9 landscape format (default is 9:16 vertical)")
     parser.add_argument("--resume", action="store_true", help="Resume from last saved state")
     parser.add_argument("--fresh", action="store_true", help="Clear saved state and start fresh")
     parser.add_argument("--dry-run", action="store_true", help="Generate prompts only (no images/video)")
@@ -1099,11 +1118,11 @@ def main():
         print("  [!] FFmpeg not found. Install with: brew install ffmpeg")
         sys.exit(1)
 
-    # Shorts mode
+    # Landscape mode override
     global VIDEO_ASPECT_RATIO
-    if args.shorts:
-        VIDEO_ASPECT_RATIO = "9:16"
-        log("Shorts mode: 9:16 aspect ratio", "INFO")
+    if args.landscape:
+        VIDEO_ASPECT_RATIO = "16:9"
+        log("Landscape mode: 16:9 aspect ratio", "INFO")
 
     # Batch mode
     if args.batch:
